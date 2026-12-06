@@ -3,6 +3,7 @@
 #import "AudioProbeUI.h"
 #import "OfflineDevices.h"
 #import "NativeDownloadQuality.h"
+#import "OfflineLibraryCatalog.h"
 static BOOL fixtureSourceMismatch;
 @implementation SAPSettingsActions
 + (NSDictionary *)snapshot {
@@ -57,9 +58,15 @@ void SAPEnableOfflineOnCurrentDevice(void (^completion)(NSDictionary *,NSString 
 // Navigation is exercised without loading the real Spotify offline library.
 void SAPShowOfflineLibrary(UIViewController *presenter) {}
 
+dispatch_block_t SAPFetchOfflineLibrary(void (^progress)(NSUInteger, NSUInteger),
+                                      void (^completion)(NSArray *, NSString *)) {
+    dispatch_async(dispatch_get_main_queue(), ^{ if (completion) completion(@[], nil); });
+    return ^{};
+}
+
 NSString *SAPAudioExportFormat(void){return @"m4a";}
 NSString *const SAPNativeDownloadQualityOfferDidChangeNotification=@"SAPFixtureNativeQualityOfferChanged";
 BOOL SAPShouldOfferNativeDownloadQuality(void){return NO;}
 BOOL SAPDismissNativeDownloadQualityOfferAndOpenSettings(void){return NO;}
 
-void SAPFixtureSetDiagnostics(UIViewController *page,BOOL enabled){((void(*)(id,SEL,BOOL))objc_msgSend)(page,NSSelectorFromString(@"applyDiagnostics:"),enabled);}
+void SAPFixtureSetDiagnostics(UIViewController *page,BOOL enabled){SAPDiagnosticsSetEnabled(enabled);[(id)page performSelector:NSSelectorFromString(@"refresh")];}

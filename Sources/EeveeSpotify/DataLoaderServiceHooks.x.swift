@@ -26,7 +26,7 @@ func captureAccessToken(from request: URLRequest?, session: URLSession? = nil) {
 // Spotify's primary URLSession delegate; patching is shared with HttpClientURLSessionHook via SpotifyResponsePatcher.
 
 class SPTDataLoaderServiceHook: ClassHook<NSObject>, SpotifySessionDelegate {
-    typealias Group = PremiumBootstrapGroup
+    typealias Group = SpotifySessionResponsesGroup
     static let targetName = "SPTDataLoaderService"
 
     func URLSession(
@@ -34,6 +34,15 @@ class SPTDataLoaderServiceHook: ClassHook<NSObject>, SpotifySessionDelegate {
         task: URLSessionDataTask,
         didCompleteWithError error: Error?
     ) {
+        if let completion = HomeFeedResponses.finish(task, error: error) {
+            if let body = completion.body { orig.URLSession(session, dataTask: task, didReceiveData: body) }
+            orig.URLSession(session, task: task, didCompleteWithError: error)
+            return
+        }
+        guard HomeFeedResponses.route(task.currentRequest?.url) == .originalHooks else {
+            orig.URLSession(session, task: task, didCompleteWithError: error)
+            return
+        }
         captureAccessToken(from: task.currentRequest, session: session)
 
         guard let url = task.currentRequest?.url else {
@@ -54,6 +63,18 @@ class SPTDataLoaderServiceHook: ClassHook<NSObject>, SpotifySessionDelegate {
         // 304 already served — suppress the second completion.
         if SpotifyResponsePatcher.consumeCustomizeTask(task.taskIdentifier) {
             orig.URLSession(session, task: task, didCompleteWithError: nil)
+            return
+        }
+
+        // Offline, a downloaded song's saved lyrics stand in for the failed request.
+        if let saved = savedLyrics(forFailed: url, error: error) {
+            DispatchQueue.main.async { [self] in
+                if let ok = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "2.0", headerFields: [:]) {
+                    orig.URLSession(session, dataTask: task, didReceiveResponse: ok, completionHandler: { _ in })
+                }
+                orig.URLSession(session, dataTask: task, didReceiveData: saved)
+                orig.URLSession(session, task: task, didCompleteWithError: nil)
+            }
             return
         }
 
@@ -87,13 +108,19 @@ class SPTDataLoaderServiceHook: ClassHook<NSObject>, SpotifySessionDelegate {
         do {
             // Since 9.1.60 the lyrics consumer is @MainActor; calling orig off-main traps.
             if url.isLyrics {
+                if answerLyricsDownloadAsync(url, buffer: buffer, task: task, deliver: { [self] data in
+                    DispatchQueue.main.async { [self] in
+                        orig.URLSession(session, dataTask: task, didReceiveData: data)
+                        orig.URLSession(session, task: task, didCompleteWithError: nil)
+                    }
+                }) { return }
                 let originalLyrics = try? Lyrics(serializedBytes: buffer)
 
                 let semaphore = DispatchSemaphore(value: 0)
                 var customLyricsData: Data?
 
                 DispatchQueue.global(qos: .userInitiated).async {
-                    customLyricsData = try? getLyricsDataForCurrentTrack(url.path, originalLyrics: originalLyrics)
+                    customLyricsData = try? eeveeLyricsData(url.path, originalLyrics: originalLyrics, task: task)
                     semaphore.signal()
                 }
 
@@ -126,6 +153,12 @@ class SPTDataLoaderServiceHook: ClassHook<NSObject>, SpotifySessionDelegate {
         didReceiveResponse response: HTTPURLResponse,
         completionHandler handler: @escaping (URLSession.ResponseDisposition) -> Void
     ) {
+        let route = HomeFeedResponses.route(task.currentRequest?.url)
+        if route != .originalHooks {
+            if route == .home { HomeFeedResponses.begin(task) }
+            orig.URLSession(session, dataTask: task, didReceiveResponse: response, completionHandler: handler)
+            return
+        }
         if let url = task.currentRequest?.url, url.isCustomize, response.statusCode == 304 {
             // A 304 would make Spotify use its unpatched disk-cached config, so replay ours as a 200.
             if let cached = SpotifyResponsePatcher.cachedCustomizeData
@@ -147,7 +180,7 @@ class SPTDataLoaderServiceHook: ClassHook<NSObject>, SpotifySessionDelegate {
         }
 
         DispatchQueue.global(qos: .userInitiated).async { [self] in
-            let data = try? getLyricsDataForCurrentTrack(url.path)
+            let data = try? eeveeLyricsData(url.path, task: task)
 
             guard let lyricsData = data,
                   let ok = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "2.0", headerFields: [:]) else {
@@ -169,6 +202,11 @@ class SPTDataLoaderServiceHook: ClassHook<NSObject>, SpotifySessionDelegate {
         dataTask task: URLSessionDataTask,
         didReceiveData data: Data
     ) {
+        switch HomeFeedResponses.route(task.currentRequest?.url) {
+        case .home: HomeFeedResponses.append(data, for: task); return
+        case .passthrough: orig.URLSession(session, dataTask: task, didReceiveData: data); return
+        case .originalHooks: break
+        }
         guard let url = task.currentRequest?.url else { return }
 
         // Replaced in didCompleteWithError; passing it through would deliver both.
